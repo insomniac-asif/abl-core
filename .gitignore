@@ -1,0 +1,33 @@
+# Environment
+.env
+.venv/
+venv/
+
+# Runtime data — never commit
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
+*.db
+# root-only: must NOT match the src/abl/memory package
+/memory/
+/logs/
+/data/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Backups
+*.bak
+*.bak-*
+*.bak_*

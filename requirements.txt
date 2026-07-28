@@ -1,0 +1,8 @@
+# Test + runtime deps for this excerpt.
+pytest>=8.0
+psutil>=5.9
+numpy>=1.26
+requests>=2.31
+
+# Optional: the 8 vector-store tests skip cleanly without a local chromadb backend.
+# chromadb>=0.5
