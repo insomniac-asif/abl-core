@@ -5,10 +5,18 @@ Star-locked contradictions → Sun Channel L2. Non-locked → newer/higher confi
 
 from __future__ import annotations
 
+import json
 import logging
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Any, Callable
+
+try:
+    from pydantic import BaseModel, ConfigDict
+except ModuleNotFoundError as exc:
+    if exc.name != "pydantic":
+        raise
+    BaseModel = None
 
 logger = logging.getLogger(__name__)
 
@@ -21,16 +29,54 @@ class ResolutionState(str, Enum):
     AUTO_RESOLVED = "AUTO_RESOLVED"
 
 
-@dataclass(frozen=True)
-class Contradiction:
-    """Frozen contradiction record."""
+if BaseModel is not None:
+    class Contradiction(BaseModel):
+        """Frozen contradiction record."""
+        model_config = ConfigDict(frozen=True)
 
-    existing_id: str
-    new_id: str
-    topic: str
-    similarity: float
-    resolution: ResolutionState
-    action: str  # "escalated", "newer_wins", "existing_wins", "gas_replaced"
+        existing_id: str
+        new_id: str
+        topic: str
+        similarity: float
+        resolution: ResolutionState
+        action: str  # "escalated", "newer_wins", "existing_wins", "gas_replaced"
+else:
+    @dataclass(frozen=True)
+    class Contradiction:
+        """Validated excerpt record when the optional Pydantic is unavailable."""
+
+        existing_id: str
+        new_id: str
+        topic: str
+        similarity: float
+        resolution: ResolutionState
+        action: str
+
+        def __post_init__(self) -> None:
+            for name in ("existing_id", "new_id", "topic", "action"):
+                if not isinstance(getattr(self, name), str):
+                    raise ValueError(f"{name} must be a string")
+            try:
+                similarity = float(self.similarity)
+                resolution = ResolutionState(self.resolution)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("invalid similarity or resolution") from exc
+            object.__setattr__(self, "similarity", similarity)
+            object.__setattr__(self, "resolution", resolution)
+
+        def model_dump(self, *, mode: str = "python") -> dict[str, Any]:
+            data = asdict(self)
+            if mode == "json":
+                data["resolution"] = self.resolution.value
+            return data
+
+        def model_dump_json(self) -> str:
+            return json.dumps(self.model_dump(mode="json"), ensure_ascii=False,
+                              separators=(",", ":"))
+
+        @classmethod
+        def model_validate_json(cls, data: str | bytes | bytearray) -> Contradiction:
+            return cls(**json.loads(data))
 
 
 class ContradictionDetector:

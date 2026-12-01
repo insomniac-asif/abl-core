@@ -115,14 +115,19 @@ def query_aware_retrieval(
 
     seen_ids: set = set()
     results: list[MemoryEntry] = []
-    # Match the detector's bounded 50-row window so retired recent rows do not
-    # immediately crowd a correction out of a small result limit.
-    query_limit = max(50, max_results) if is_retired is not None else max_results
-
     for entity in entities:
         try:
-            matched = memory_store.query(keyword=entity, top_k=query_limit)
-            for entry in _filter_retired(matched, is_retired):
+            query_limit = max(50, max_results) if is_retired is not None else max_results
+            while True:
+                matched = memory_store.query(keyword=entity, top_k=query_limit)
+                active = _filter_retired(matched, is_retired)
+                if (is_retired is None or len(active) >= max_results
+                        or len(matched) < query_limit):
+                    break
+                # The store has no offset API. Expand the prefix until enough
+                # active matches are found or all matching rows are exhausted.
+                query_limit *= 2
+            for entry in active:
                 if entry.id not in seen_ids:
                     results.append(entry)
                     seen_ids.add(entry.id)

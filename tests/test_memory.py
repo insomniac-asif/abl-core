@@ -1,7 +1,10 @@
 """Tests for Memory Layer — Section 01."""
 
+import builtins
+import importlib.util
+import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -9,7 +12,7 @@ import pytest
 
 from abl.memory.types import MemoryEntry
 from abl.memory.contradiction import ContradictionDetector, ResolutionState
-from abl.memory import retrieval
+from abl.memory import contradiction, retrieval
 from abl.memory.store import MemoryStore
 from abl.memory.structured import StructuredStore
 from abl.memory.vector import VectorStore
@@ -180,6 +183,60 @@ class TestMemoryStore:
         assert len(results) == 0
 
 
+class TestContradictionContract:
+    @pytest.fixture(params=["native", "without_pydantic"])
+    def record_module(self, request, monkeypatch):
+        if request.param == "native":
+            return contradiction
+        original_import = builtins.__import__
+
+        def without_pydantic(name, *args, **kwargs):
+            if name == "pydantic":
+                raise ModuleNotFoundError("synthetic missing dependency", name=name)
+            return original_import(name, *args, **kwargs)
+
+        name = "synthetic_contradiction_without_pydantic"
+        spec = importlib.util.spec_from_file_location(name, contradiction.__file__)
+        module = importlib.util.module_from_spec(spec)
+        with monkeypatch.context() as isolated:
+            isolated.setitem(sys.modules, name, module)
+            isolated.setattr(builtins, "__import__", without_pydantic)
+            spec.loader.exec_module(module)
+        return module
+
+    @pytest.fixture
+    def fields(self, record_module):
+        return dict(
+            existing_id="synthetic:original", new_id="synthetic:correction",
+            topic="Widget status", similarity=0.9,
+            resolution=record_module.ResolutionState.AUTO_RESOLVED, action="newer_wins",
+        )
+
+    def test_serialization_round_trip(self, record_module, fields):
+        record = record_module.Contradiction(**fields)
+        assert record.model_dump() == fields
+        assert record.model_dump(mode="json")["resolution"] == "AUTO_RESOLVED"
+        assert record_module.Contradiction.model_validate_json(record.model_dump_json()) == record
+
+    @pytest.mark.parametrize("field,value", [
+        ("existing_id", 1), ("new_id", 1), ("topic", 1),
+        ("similarity", "not-a-float"), ("resolution", "NOT_A_STATE"), ("action", 1),
+    ])
+    def test_invalid_fields_are_rejected(self, record_module, fields, field, value):
+        fields[field] = value
+        with pytest.raises(ValueError):
+            record_module.Contradiction(**fields)
+
+    def test_valid_inputs_are_normalized_and_frozen(self, record_module, fields):
+        fields.update(similarity="0.9", resolution="AUTO_RESOLVED")
+        record = record_module.Contradiction(**fields)
+        assert record.similarity == 0.9
+        assert record.resolution is record_module.ResolutionState.AUTO_RESOLVED
+        with pytest.raises((ValueError, AttributeError)):
+            record.action = "existing_wins"
+        assert record.action == "newer_wins"
+
+
 class TestMemoryRetraction:
     @pytest.fixture(autouse=True)
     def synthetic_entities(self, monkeypatch):
@@ -258,6 +315,43 @@ class TestMemoryRetraction:
         assert retrieval.build_augmented_user_message(
             "check Widget", retained, is_retired=is_retired,
         ) == "check Widget"
+
+    @pytest.mark.parametrize("retired_count,max_results,active_count", [
+        (50, 1, 2), (125, 3, 4), (100, 1, 0), (100, 3, 1),
+    ])
+    def test_retired_matches_cannot_crowd_out_active_corrections(
+        self, structured, retired_count, max_results, active_count,
+    ):
+        retired = set()
+        for index in range(retired_count):
+            entry = self._entry(f"Widget obsolete report {index}", 2)
+            structured.store(entry)
+            retired.add(entry.id)
+        corrections = [
+            _make_entry(
+                content=f"Widget correction {index}", source="synthetic:correction",
+                created_at=datetime(2026, 1, 1, tzinfo=timezone.utc)
+                + timedelta(seconds=index),
+            )
+            for index in range(active_count)
+        ]
+        for entry in corrections:
+            structured.store(entry)
+
+        results = retrieval.query_aware_retrieval(
+            "check Widget", structured, max_results=max_results,
+            is_retired=lambda mid: mid in retired,
+        )
+        assert [entry.id for entry in results] == [
+            entry.id for entry in list(reversed(corrections))[:max_results]
+        ]
+        prompt = retrieval.build_augmented_user_message("check Widget", results)
+        if corrections:
+            assert "synthetic:correction" in prompt
+        else:
+            assert prompt == "check Widget"
+        assert "obsolete report" not in prompt
+        assert all(structured.get(mid) is not None for mid in retired)
 
     @pytest.mark.parametrize("status", ["raises", "unknown"])
     def test_unavailable_retirement_status_cannot_ground_answer(self, structured, status):
