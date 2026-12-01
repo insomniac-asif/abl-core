@@ -1,11 +1,15 @@
 """Tests for Memory Layer — Section 01."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from abl.memory.types import MemoryEntry
+from abl.memory.contradiction import ContradictionDetector, ResolutionState
+from abl.memory import retrieval
 from abl.memory.store import MemoryStore
 from abl.memory.structured import StructuredStore
 from abl.memory.vector import VectorStore
@@ -174,3 +178,133 @@ class TestMemoryStore:
         assert structured.get(entry_id) is None
         results = vector.search("deleted", top_k=5)
         assert len(results) == 0
+
+
+class TestMemoryRetraction:
+    @pytest.fixture(autouse=True)
+    def synthetic_entities(self, monkeypatch):
+        # These controls must never load an operator profile.
+        monkeypatch.setattr(retrieval, "_KNOWN_ENTITIES", [])
+
+    def _entry(self, content, day, source="synthetic:report"):
+        return _make_entry(
+            content=content, source=source,
+            created_at=datetime(2026, 1, day, tzinfo=timezone.utc),
+        )
+
+    @pytest.mark.parametrize("confidence,action", [
+        (0.9, "newer_wins"), (0.1, "existing_wins"),
+    ])
+    def test_resolved_contradiction_retires_only_loser(self, structured, confidence, action):
+        original = self._entry("Widget is valid", 3, "synthetic:original")
+        correction = self._entry("Widget is invalid", 2, "synthetic:correction")
+        unrelated = self._entry("Widget is blue", 1)
+        structured.store(original)
+        structured.store(unrelated)
+        retired = {}
+        detector = ContradictionDetector(
+            memory_store=structured,
+            gravity_classifier=SimpleNamespace(get=lambda _: SimpleNamespace(tier="planet")),
+            _retire_fn=lambda mid, reason: retired.update({mid: reason}),
+        )
+        records = detector.check(str(correction.id), correction.content, confidence)
+        structured.store(correction)
+        winner, loser = ((correction, original) if action == "newer_wins"
+                         else (original, correction))
+        assert len(records) == 1
+        assert records[0].resolution == ResolutionState.AUTO_RESOLVED
+        assert records[0].action == action
+        assert (records[0].existing_id, records[0].new_id) == (
+            str(original.id), str(correction.id),
+        )
+        assert retired == {str(loser.id): f"contradiction:{action}"}
+        is_retired = lambda mid: str(mid) in retired
+        results = retrieval.query_aware_retrieval(
+            "check Widget", structured, max_results=1, is_retired=is_retired,
+        )
+        assert [entry.id for entry in results] == [winner.id]
+        prompt = retrieval.build_augmented_user_message("check Widget", results)
+        assert winner.source in prompt and str(winner.id) in prompt
+        assert loser.content not in prompt
+        assert structured.get(loser.id) is not None  # Retirement is not deletion.
+        assert structured.get(unrelated.id) == unrelated
+
+    def test_retraction_filters_new_recall_and_retained_results(self, structured):
+        original = self._entry("Widget is valid", 2)
+        independent = self._entry("Widget is blue", 1)
+        structured.store(original)
+        structured.store(independent)
+        retired = set()
+        is_retired = lambda mid: mid in retired
+        retained = retrieval.query_aware_retrieval(
+            "check Widget", structured, is_retired=is_retired,
+        )
+        assert {entry.id for entry in retained} == {original.id, independent.id}
+        retired.add(original.id)
+        current = retrieval.query_aware_retrieval(
+            "check Widget", structured, max_results=1, is_retired=is_retired,
+        )
+        assert [entry.id for entry in current] == [independent.id]
+        prompt = retrieval.build_augmented_user_message(
+            "check Widget", retained, is_retired=is_retired,
+        )
+        assert original.content not in prompt and independent.content in prompt
+        assert len(retained) == 2  # Filtering does not mutate a retained snapshot.
+        assert structured.get(original.id) == original
+        retired.add(independent.id)
+        assert retrieval.query_aware_retrieval(
+            "check Widget", structured, is_retired=is_retired,
+        ) == []
+        assert retrieval.build_augmented_user_message(
+            "check Widget", retained, is_retired=is_retired,
+        ) == "check Widget"
+
+    @pytest.mark.parametrize("status", ["raises", "unknown"])
+    def test_unavailable_retirement_status_cannot_ground_answer(self, structured, status):
+        unknown = self._entry("Widget is valid", 2)
+        active = self._entry("Widget is blue", 1)
+        for entry in (unknown, active):
+            structured.store(entry)
+
+        def is_retired(mid):
+            if mid == unknown.id:
+                if status == "raises":
+                    raise RuntimeError("synthetic retirement status unavailable")
+                return None
+            return False
+
+        results = retrieval.query_aware_retrieval(
+            "check Widget", structured, max_results=1, is_retired=is_retired,
+        )
+        assert [entry.id for entry in results] == [active.id]
+        prompt = retrieval.build_augmented_user_message(
+            "check Widget", [unknown, active], is_retired=is_retired,
+        )
+        assert unknown.content not in prompt and active.content in prompt
+
+    @pytest.mark.parametrize("source", ["synthetic:report", ""])
+    def test_pending_conflict_and_missing_provenance_stay_uncertain(self, structured, source):
+        original = self._entry("Widget is valid", 1, source)
+        correction = self._entry("Widget is invalid", 2, "synthetic:correction")
+        structured.store(original)
+        escalations, retired = [], []
+        detector = ContradictionDetector(
+            memory_store=structured,
+            gravity_classifier=SimpleNamespace(get=lambda _: SimpleNamespace(tier="star")),
+            _sun_channel_fn=lambda event, detail: escalations.append((event, detail)),
+            _retire_fn=lambda mid, reason: retired.append(mid),
+        )
+        records = detector.check(str(correction.id), correction.content, 1.0)
+        structured.store(correction)
+        assert len(records) == 1 and records[0].resolution == ResolutionState.PENDING
+        assert records[0].action == "escalated" and retired == []
+        assert escalations[0][1]["existing_id"] == str(original.id)
+        results = retrieval.query_aware_retrieval("check Widget", structured)
+        assert {entry.id for entry in results} == {original.id, correction.id}
+        prompt = retrieval.build_augmented_user_message("check Widget", results)
+        for entry in (original, correction):
+            assert entry.content in prompt and str(entry.id) in prompt
+            assert f"source={entry.source or 'unknown'}" in prompt
+        assert "uncertain" in prompt.lower()
+        assert "answer confidently" not in prompt
+        assert "Never say" not in prompt

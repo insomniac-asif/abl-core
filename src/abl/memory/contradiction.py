@@ -6,10 +6,9 @@ Star-locked contradictions → Sun Channel L2. Non-locked → newer/higher confi
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable
-
-from pydantic import BaseModel, ConfigDict
 
 logger = logging.getLogger(__name__)
 
@@ -22,9 +21,9 @@ class ResolutionState(str, Enum):
     AUTO_RESOLVED = "AUTO_RESOLVED"
 
 
-class Contradiction(BaseModel):
+@dataclass(frozen=True)
+class Contradiction:
     """Frozen contradiction record."""
-    model_config = ConfigDict(frozen=True)
 
     existing_id: str
     new_id: str
