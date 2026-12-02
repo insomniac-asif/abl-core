@@ -12,10 +12,16 @@ from enum import Enum
 from typing import Any, Callable
 
 try:
-    from pydantic import BaseModel, ConfigDict
+    from pydantic import BaseModel
 except ModuleNotFoundError as exc:
     if exc.name != "pydantic":
         raise
+    BaseModel = None
+
+if BaseModel is not None and hasattr(BaseModel, "model_dump"):
+    from pydantic import ConfigDict
+else:
+    # Pydantic v1 may export ConfigDict, but cannot enforce the v2 contract.
     BaseModel = None
 
 logger = logging.getLogger(__name__)
@@ -39,11 +45,11 @@ if BaseModel is not None:
         topic: str
         similarity: float
         resolution: ResolutionState
-        action: str  # "escalated", "newer_wins", "existing_wins", "gas_replaced"
+        action: str  # Escalation, acknowledged winner, or retirement failure/unavailability.
 else:
     @dataclass(frozen=True)
     class Contradiction:
-        """Validated excerpt record when the optional Pydantic is unavailable."""
+        """Validated excerpt record when Pydantic's v2 API is unavailable."""
 
         existing_id: str
         new_id: str
@@ -89,6 +95,7 @@ class ContradictionDetector:
         _similarity_fn — injectable similarity function
         _contradiction_fn — injectable contradiction check (returns True if contradicting)
         _sun_channel_fn — injectable Sun Channel L2 callback
+        _retire_fn — must return only after durable retirement, or raise on failure
     """
 
     def __init__(
@@ -148,18 +155,15 @@ class ContradictionDetector:
             if not self._contradiction_fn(new_content, entry.content):
                 continue
 
-            # Contradiction found — resolve
+            # Contradiction found — select a proposed winner.
             existing_tier = self._get_tier(str(entry.id))
             existing_confidence = self._get_confidence(str(entry.id))
             topic = new_content[:100]
+            resolution = ResolutionState.PENDING
 
             if existing_tier == "star":
                 # Star-locked → escalate to the operator
-                contradiction = Contradiction(
-                    existing_id=str(entry.id), new_id=new_id,
-                    topic=topic, similarity=sim,
-                    resolution=ResolutionState.PENDING, action="escalated",
-                )
+                action = "escalated"
                 if self._sun_channel_fn:
                     self._sun_channel_fn("contradiction_star_locked", {
                         "existing_id": str(entry.id),
@@ -167,39 +171,38 @@ class ContradictionDetector:
                         "topic": topic,
                     })
             elif existing_tier == "gas":
-                contradiction = Contradiction(
-                    existing_id=str(entry.id), new_id=new_id,
-                    topic=topic, similarity=sim,
-                    resolution=ResolutionState.AUTO_RESOLVED, action="gas_replaced",
-                )
+                action = "gas_replaced"
             elif new_confidence > existing_confidence:
-                contradiction = Contradiction(
-                    existing_id=str(entry.id), new_id=new_id,
-                    topic=topic, similarity=sim,
-                    resolution=ResolutionState.AUTO_RESOLVED, action="newer_wins",
-                )
+                action = "newer_wins"
             else:
-                contradiction = Contradiction(
-                    existing_id=str(entry.id), new_id=new_id,
-                    topic=topic, similarity=sim,
-                    resolution=ResolutionState.AUTO_RESOLVED, action="existing_wins",
-                )
+                action = "existing_wins"
 
             # Actually RETIRE the loser so it stops being recalled — not just
             # classified. newer_wins/gas_replaced retire the existing memory;
             # existing_wins retires the just-written one. star is escalated to
             # the operator (above), never auto-retired.
-            if self._retire_fn is not None and contradiction.action != "escalated":
+            if action != "escalated":
                 loser = (
                     str(entry.id)
-                    if contradiction.action in ("newer_wins", "gas_replaced")
+                    if action in ("newer_wins", "gas_replaced")
                     else new_id
                 )
-                try:
-                    self._retire_fn(loser, f"contradiction:{contradiction.action}")
-                except Exception:
-                    logger.warning("Contradiction retire failed for %s", loser, exc_info=True)
+                if self._retire_fn is None:
+                    action = "retirement_unavailable"
+                else:
+                    try:
+                        self._retire_fn(loser, f"contradiction:{action}")
+                    except Exception:
+                        logger.warning("Contradiction retire failed for %s", loser, exc_info=True)
+                        action = "retirement_failed"
+                    else:
+                        resolution = ResolutionState.AUTO_RESOLVED
 
+            contradiction = Contradiction(
+                existing_id=str(entry.id), new_id=new_id,
+                topic=topic, similarity=sim,
+                resolution=resolution, action=action,
+            )
             results.append(contradiction)
             self._contradictions.append(contradiction)
 

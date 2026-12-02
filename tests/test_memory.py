@@ -184,23 +184,28 @@ class TestMemoryStore:
 
 
 class TestContradictionContract:
-    @pytest.fixture(params=["native", "without_pydantic"])
+    @pytest.fixture(params=["native", "without_pydantic", "legacy_pydantic"])
     def record_module(self, request, monkeypatch):
         if request.param == "native":
             return contradiction
         original_import = builtins.__import__
 
-        def without_pydantic(name, *args, **kwargs):
+        def optional_pydantic(name, *args, **kwargs):
             if name == "pydantic":
-                raise ModuleNotFoundError("synthetic missing dependency", name=name)
+                if request.param == "without_pydantic":
+                    raise ModuleNotFoundError("synthetic missing dependency", name=name)
+                # Pydantic v1 can export ConfigDict without the v2 model API.
+                return SimpleNamespace(
+                    BaseModel=type("LegacyBaseModel", (), {}), ConfigDict=dict,
+                )
             return original_import(name, *args, **kwargs)
 
-        name = "synthetic_contradiction_without_pydantic"
+        name = f"synthetic_contradiction_{request.param}"
         spec = importlib.util.spec_from_file_location(name, contradiction.__file__)
         module = importlib.util.module_from_spec(spec)
         with monkeypatch.context() as isolated:
             isolated.setitem(sys.modules, name, module)
-            isolated.setattr(builtins, "__import__", without_pydantic)
+            isolated.setattr(builtins, "__import__", optional_pydantic)
             spec.loader.exec_module(module)
         return module
 
@@ -249,10 +254,11 @@ class TestMemoryRetraction:
             created_at=datetime(2026, 1, day, tzinfo=timezone.utc),
         )
 
-    @pytest.mark.parametrize("confidence,action", [
-        (0.9, "newer_wins"), (0.1, "existing_wins"),
+    @pytest.mark.parametrize("tier,confidence,action", [
+        ("planet", 0.9, "newer_wins"), ("planet", 0.1, "existing_wins"),
+        ("gas", 0.1, "gas_replaced"),
     ])
-    def test_resolved_contradiction_retires_only_loser(self, structured, confidence, action):
+    def test_resolved_contradiction_retires_only_loser(self, structured, tier, confidence, action):
         original = self._entry("Widget is valid", 3, "synthetic:original")
         correction = self._entry("Widget is invalid", 2, "synthetic:correction")
         unrelated = self._entry("Widget is blue", 1)
@@ -261,12 +267,12 @@ class TestMemoryRetraction:
         retired = {}
         detector = ContradictionDetector(
             memory_store=structured,
-            gravity_classifier=SimpleNamespace(get=lambda _: SimpleNamespace(tier="planet")),
+            gravity_classifier=SimpleNamespace(get=lambda _: SimpleNamespace(tier=tier)),
             _retire_fn=lambda mid, reason: retired.update({mid: reason}),
         )
         records = detector.check(str(correction.id), correction.content, confidence)
         structured.store(correction)
-        winner, loser = ((correction, original) if action == "newer_wins"
+        winner, loser = ((correction, original) if action in ("newer_wins", "gas_replaced")
                          else (original, correction))
         assert len(records) == 1
         assert records[0].resolution == ResolutionState.AUTO_RESOLVED
@@ -285,6 +291,56 @@ class TestMemoryRetraction:
         assert loser.content not in prompt
         assert structured.get(loser.id) is not None  # Retirement is not deletion.
         assert structured.get(unrelated.id) == unrelated
+
+    @pytest.mark.parametrize("tier,confidence,proposed_action", [
+        ("planet", 0.9, "newer_wins"), ("planet", 0.1, "existing_wins"),
+        ("gas", 0.1, "gas_replaced"),
+    ])
+    @pytest.mark.parametrize("retirement", ["raises", "missing"])
+    def test_unacknowledged_retirement_stays_pending(
+        self, structured, tier, confidence, proposed_action, retirement,
+    ):
+        original = self._entry("Widget is valid", 1, "synthetic:original")
+        correction = self._entry("Widget is invalid", 2, "synthetic:correction")
+        structured.store(original)
+        attempts, persisted = [], []
+
+        def fail_retirement(mid, reason):
+            attempts.append((mid, reason))
+            raise RuntimeError("synthetic retirement persistence unavailable")
+
+        detector = ContradictionDetector(
+            memory_store=structured,
+            gravity_classifier=SimpleNamespace(get=lambda _: SimpleNamespace(tier=tier)),
+            _retire_fn=fail_retirement if retirement == "raises" else None,
+            _on_change=lambda: persisted.append(detector.all_contradictions),
+        )
+        records = detector.check(str(correction.id), correction.content, confidence)
+        structured.store(correction)
+        assert len(records) == 1
+        assert records[0].resolution == ResolutionState.PENDING
+        assert records[0].action == (
+            "retirement_failed" if retirement == "raises" else "retirement_unavailable"
+        )
+        assert (records[0].existing_id, records[0].new_id) == (
+            str(original.id), str(correction.id),
+        )
+        assert detector.all_contradictions == records and persisted == [records]
+        loser = correction if proposed_action == "existing_wins" else original
+        assert attempts == (
+            [(str(loser.id), f"contradiction:{proposed_action}")]
+            if retirement == "raises" else []
+        )
+        results = retrieval.query_aware_retrieval(
+            "check Widget", structured, is_retired=lambda _: False,
+        )
+        assert {entry.id for entry in results} == {original.id, correction.id}
+        prompt = retrieval.build_augmented_user_message("check Widget", results)
+        for entry in (original, correction):
+            assert entry.content in prompt and str(entry.id) in prompt
+            assert f"source={entry.source}" in prompt
+            assert structured.get(entry.id) == entry
+        assert "uncertain" in prompt.lower()
 
     def test_retraction_filters_new_recall_and_retained_results(self, structured):
         original = self._entry("Widget is valid", 2)
