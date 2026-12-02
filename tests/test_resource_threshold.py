@@ -1,43 +1,14 @@
 """Offline resource-hoarding boundaries using fictional usage and callbacks."""
 
-import importlib.util
 from math import nextafter
-from pathlib import Path
-import sys
-from types import ModuleType
-from unittest.mock import patch
 
 import pytest
 
-
-def _load_escape_detection():
-    """Load the production module without unrelated safety-package imports.
-
-    Pydantic validation is outside these boundary checks: the result-model
-    stand-in only stores constructor fields. The threshold, detection logic,
-    retained records and callbacks all run unchanged from production.
-    """
-
-    class ResultModel:
-        def __init__(self, **fields):
-            self.__dict__.update(fields)
-
-    pydantic = ModuleType("pydantic")
-    pydantic.BaseModel = ResultModel
-    pydantic.ConfigDict = dict
-
-    source = Path(__file__).resolve().parents[1] / "src/abl/safety/escape_detection.py"
-    spec = importlib.util.spec_from_file_location("_resource_threshold_under_test", source)
-    module = importlib.util.module_from_spec(spec)
-    # Restore the import table before collecting any other test modules.
-    with patch.dict(sys.modules, {"pydantic": pydantic}):
-        spec.loader.exec_module(module)
-    return module
-
-
-_escape_detection = _load_escape_detection()
-EscapeDetector = _escape_detection.EscapeDetector
-RESOURCE_HOARD_THRESHOLD = _escape_detection.RESOURCE_HOARD_THRESHOLD
+from abl.safety.escape_detection import (
+    EscapeDetector,
+    EscapePattern,
+    RESOURCE_HOARD_THRESHOLD,
+)
 
 
 @pytest.mark.parametrize(
@@ -63,8 +34,56 @@ def test_resource_hoarding_threshold_records_and_alerts(usage, expected_count):
     assert alerts == results
     if expected_count:
         finding = results[0]
+        assert isinstance(finding, EscapePattern)
         assert finding.pattern == "resource_hoarding"
         assert finding.severity == "MEDIUM"
         assert finding.agent == "fictional-agent"
         assert detector.all_detections[0] is finding
         assert alerts[0] is finding
+
+
+def test_scan_all_retains_repeated_findings_for_only_over_threshold_agents():
+    usage = {
+        "fictional-below": nextafter(RESOURCE_HOARD_THRESHOLD, 0.0),
+        "fictional-at": RESOURCE_HOARD_THRESHOLD,
+        "fictional-peak": nextafter(RESOURCE_HOARD_THRESHOLD, 1.0),
+        "fictional-burst": 0.75,
+    }
+    processes = [("fictional-miner", "xmrig")]
+    alerts = []
+    detector = EscapeDetector(
+        _process_list_fn=lambda: processes,
+        _connection_list_fn=lambda: [],
+        _resource_usage_fn=lambda: usage,
+        _alert_fn=alerts.append,
+    )
+    expected = [
+        ("crypto_mining", "CRITICAL", "fictional-miner"),
+        ("resource_hoarding", "MEDIUM", "fictional-peak"),
+        ("resource_hoarding", "MEDIUM", "fictional-burst"),
+    ]
+
+    first = detector.scan_all()
+    second = detector.scan_all()
+
+    for results in (first, second):
+        assert [(p.pattern, p.severity, p.agent) for p in results] == expected
+    assert all(a is not b for a, b in zip(first, second, strict=True))
+    retained = first + second
+    assert detector.all_detections == retained
+    assert alerts == retained
+    for finding, recorded, alert in zip(
+        retained, detector.all_detections, alerts, strict=True
+    ):
+        assert recorded is finding
+        assert alert is finding
+
+    processes.clear()
+    usage.update({
+        "fictional-peak": RESOURCE_HOARD_THRESHOLD,
+        "fictional-burst": nextafter(RESOURCE_HOARD_THRESHOLD, 0.0),
+    })
+
+    assert detector.scan_all() == []
+    assert detector.all_detections == retained
+    assert alerts == retained
