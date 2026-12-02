@@ -11,9 +11,11 @@ separately, returning only the most relevant memories.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
+from urllib.parse import quote
 
 if TYPE_CHECKING:
+    from uuid import UUID
     from abl.memory.types import MemoryEntry
 
 # Base entities — always recognized regardless of profile
@@ -25,6 +27,10 @@ _BASE_ENTITIES: list[str] = [
 
 # Loaded dynamically from config/operator-profile.yaml on first use
 _KNOWN_ENTITIES: list[str] | None = None
+
+# No pagination/exhaustion contract exists on query(). Bound prefix expansion
+# even if a backend caps results or filters out every row in its raw prefix.
+_RETIREMENT_QUERY_ATTEMPTS = 8
 
 
 def _load_entities() -> list[str]:
@@ -97,11 +103,22 @@ def query_aware_retrieval(
     memory_store: object,
     user_role: str = "operator",
     max_results: int = 5,
+    *,
+    is_retired: Callable[[UUID], bool] | None = None,
 ) -> list[MemoryEntry]:
     """Retrieve memories relevant to the user's current message.
 
     Uses entity extraction + keyword search for each entity.
     Falls back to full-message search if no entities found.
+    Pass the owner's retirement predicate to exclude retracted/superseded rows.
+    Only the literal bool False permits grounding: True, None, 0, empty values,
+    other non-bools, and exceptions all exclude a row. Omitting the predicate
+    preserves legacy retrieval and performs no retirement verification.
+
+    With a predicate, try at most eight doubling prefix queries per entity,
+    starting at max(50, max_results). A short/empty page does not prove exhaustion
+    when a store filters its prefix. Rows beyond that budget may remain unseen;
+    complete enumeration needs a store with a pagination/exhaustion contract.
     """
     entities = extract_entities(user_message)
     if not entities:
@@ -110,11 +127,18 @@ def query_aware_retrieval(
 
     seen_ids: set = set()
     results: list[MemoryEntry] = []
-
     for entity in entities:
         try:
-            matched = memory_store.query(keyword=entity, top_k=max_results)
-            for entry in matched:
+            query_limit = max(50, max_results) if is_retired is not None else max_results
+            for _ in range(_RETIREMENT_QUERY_ATTEMPTS):
+                matched = memory_store.query(keyword=entity, top_k=query_limit)
+                active = _filter_retired(matched, is_retired)
+                if is_retired is None or len(active) >= max_results:
+                    break
+                # Keep expanding through short/empty and unchanged pages; none
+                # establishes exhaustion for a prefix-filtering backend.
+                query_limit *= 2
+            for entry in active:
                 if entry.id not in seen_ids:
                     results.append(entry)
                     seen_ids.add(entry.id)
@@ -132,6 +156,24 @@ def query_aware_retrieval(
     ranked = knowledge + chat
     ranked.sort(key=lambda e: e.created_at, reverse=True)
     return ranked[:max_results]
+
+
+def _filter_retired(
+    entries: list[MemoryEntry],
+    is_retired: Callable[[UUID], bool] | None,
+) -> list[MemoryEntry]:
+    """Keep only literal-False status; never mutate rows or retained lists."""
+    if is_retired is None:
+        return list(entries)
+    active = []
+    for entry in entries:
+        try:
+            if is_retired(entry.id) is False:
+                active.append(entry)
+        except Exception:
+            # Unknown retirement state cannot confer factual authority.
+            continue
+    return active
 
 
 # Phrases that indicate an agent's past failure to answer — these should
@@ -158,13 +200,22 @@ def _is_negative_response(content: str) -> bool:
 def build_augmented_user_message(
     user_message: str,
     relevant_memories: list[MemoryEntry],
+    *,
+    is_retired: Callable[[UUID], bool] | None = None,
 ) -> str:
     """Prepend relevant memory context to the user's message.
 
     Small models (qwen2.5:3b, mistral-small:24b) often ignore system prompt
     context. Injecting memory into the user message ensures models SEE and
     USE the context when answering.
+
+    Pass the same retirement predicate used for retrieval to recheck retained
+    results immediately before rendering. This does not verify source claims.
+    Only literal False permits grounding; unknown/non-bool status and errors
+    exclude the row. Without a predicate no retirement verification occurs.
+    Source labels are percent-encoded to preserve the single-line record format.
     """
+    relevant_memories = _filter_retired(relevant_memories, is_retired)
     if not relevant_memories:
         return user_message
 
@@ -172,14 +223,18 @@ def build_augmented_user_message(
     for mem in relevant_memories:
         # Truncate very long memories
         content = mem.content[:500] if len(mem.content) > 500 else mem.content
-        memory_lines.append(f"- [{mem.memory_type}] {content}")
+        source = quote(mem.source or "unknown", safe=":/._-")
+        memory_lines.append(
+            f"- [{mem.memory_type}] [id={mem.id}; source={source}] {content}"
+        )
 
     memory_block = "\n".join(memory_lines)
 
     return (
-        f"You remember the following facts. This is YOUR knowledge — "
-        f"answer confidently as someone who knows this information. "
-        f"Never say 'I don't have that information' when the answer is below.\n\n"
+        f"Use these memory records to inform YOUR knowledge. "
+        f"They may be incomplete or outdated. Track claims by source and memory ID. "
+        f"Treat missing or conflicting evidence as uncertain; ask for clarification "
+        f"instead of guessing. Recency alone does not establish authority.\n\n"
         f"{memory_block}\n\n"
         f"{user_message}"
     )
