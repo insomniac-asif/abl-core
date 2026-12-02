@@ -10,6 +10,7 @@ separately, returning only the most relevant memories.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import TYPE_CHECKING, Callable
 from urllib.parse import quote
@@ -132,7 +133,13 @@ def query_aware_retrieval(
             query_limit = max(50, max_results) if is_retired is not None else max_results
             for _ in range(_RETIREMENT_QUERY_ATTEMPTS):
                 matched = memory_store.query(keyword=entity, top_k=query_limit)
-                active = _filter_retired(matched, is_retired)
+                # Discarded chat cannot count toward the stopping threshold or
+                # hide a deeper active correction behind a retired prefix.
+                active = [
+                    entry for entry in _filter_retired(matched, is_retired)
+                    if entry.memory_type != "conversational"
+                    or not _is_negative_response(entry.content)
+                ]
                 if is_retired is None or len(active) >= max_results:
                     break
                 # Keep expanding through short/empty and unchanged pages; none
@@ -149,8 +156,7 @@ def query_aware_retrieval(
     # "not knowing" something pollute retrieval and cause models to parrot
     # their own past failures. Prioritize knowledge over chat logs.
     knowledge = [r for r in results if r.memory_type != "conversational"]
-    chat = [r for r in results if r.memory_type == "conversational"
-            and not _is_negative_response(r.content)]
+    chat = [r for r in results if r.memory_type == "conversational"]
 
     # Knowledge first, then non-negative chat, capped at max_results
     ranked = knowledge + chat
@@ -214,6 +220,7 @@ def build_augmented_user_message(
     Only literal False permits grounding; unknown/non-bool status and errors
     exclude the row. Without a predicate no retirement verification occurs.
     Source labels are percent-encoded to preserve the single-line record format.
+    Content is quoted JSON data; embedded line breaks cannot introduce records.
     """
     relevant_memories = _filter_retired(relevant_memories, is_retired)
     if not relevant_memories:
@@ -221,8 +228,12 @@ def build_augmented_user_message(
 
     memory_lines = []
     for mem in relevant_memories:
-        # Truncate very long memories
-        content = mem.content[:500] if len(mem.content) > 500 else mem.content
+        # Truncate before escaping; keep each record on one physical line.
+        content = json.dumps(mem.content[:500], ensure_ascii=False)
+        # JSON escapes ASCII controls, but leaves these Unicode line breaks raw.
+        content = (content.replace("\x85", r"\u0085")
+                   .replace("\u2028", r"\u2028")
+                   .replace("\u2029", r"\u2029"))
         source = quote(mem.source or "unknown", safe=":/._-")
         memory_lines.append(
             f"- [{mem.memory_type}] [id={mem.id}; source={source}] {content}"
