@@ -219,7 +219,7 @@ def build_augmented_user_message(
     results by string ID immediately before rendering. This does not verify source claims.
     Only literal False permits grounding; unknown/non-bool status and errors
     exclude the row. Without a predicate no retirement verification occurs.
-    Source labels are percent-encoded to preserve the single-line record format.
+    Source and memory type labels are percent-encoded to preserve record boundaries.
     Content is quoted JSON data; embedded line breaks cannot introduce records.
     """
     relevant_memories = _filter_retired(relevant_memories, is_retired)
@@ -235,8 +235,9 @@ def build_augmented_user_message(
                    .replace("\u2028", r"\u2028")
                    .replace("\u2029", r"\u2029"))
         source = quote(mem.source or "unknown", safe=":/._-")
+        memory_type = quote(mem.memory_type, safe=":/._-")
         memory_lines.append(
-            f"- [{mem.memory_type}] [id={mem.id}; source={source}] {content}"
+            f"- [{memory_type}] [id={mem.id}; source={source}] {content}"
         )
 
     memory_block = "\n".join(memory_lines)
