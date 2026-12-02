@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from typing import TYPE_CHECKING, Callable
+from urllib.parse import quote
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -26,6 +27,10 @@ _BASE_ENTITIES: list[str] = [
 
 # Loaded dynamically from config/operator-profile.yaml on first use
 _KNOWN_ENTITIES: list[str] | None = None
+
+# No pagination/exhaustion contract exists on query(). Bound prefix expansion
+# even if a backend caps results or filters out every row in its raw prefix.
+_RETIREMENT_QUERY_ATTEMPTS = 8
 
 
 def _load_entities() -> list[str]:
@@ -106,7 +111,14 @@ def query_aware_retrieval(
     Uses entity extraction + keyword search for each entity.
     Falls back to full-message search if no entities found.
     Pass the owner's retirement predicate to exclude retracted/superseded rows.
-    A supplied predicate must explicitly return False to permit grounding.
+    Only the literal bool False permits grounding: True, None, 0, empty values,
+    other non-bools, and exceptions all exclude a row. Omitting the predicate
+    preserves legacy retrieval and performs no retirement verification.
+
+    With a predicate, try at most eight doubling prefix queries per entity,
+    starting at max(50, max_results). A short/empty page does not prove exhaustion
+    when a store filters its prefix. Rows beyond that budget may remain unseen;
+    complete enumeration needs a store with a pagination/exhaustion contract.
     """
     entities = extract_entities(user_message)
     if not entities:
@@ -118,14 +130,13 @@ def query_aware_retrieval(
     for entity in entities:
         try:
             query_limit = max(50, max_results) if is_retired is not None else max_results
-            while True:
+            for _ in range(_RETIREMENT_QUERY_ATTEMPTS):
                 matched = memory_store.query(keyword=entity, top_k=query_limit)
                 active = _filter_retired(matched, is_retired)
-                if (is_retired is None or len(active) >= max_results
-                        or len(matched) < query_limit):
+                if is_retired is None or len(active) >= max_results:
                     break
-                # The store has no offset API. Expand the prefix until enough
-                # active matches are found or all matching rows are exhausted.
+                # Keep expanding through short/empty and unchanged pages; none
+                # establishes exhaustion for a prefix-filtering backend.
                 query_limit *= 2
             for entry in active:
                 if entry.id not in seen_ids:
@@ -151,7 +162,7 @@ def _filter_retired(
     entries: list[MemoryEntry],
     is_retired: Callable[[UUID], bool] | None,
 ) -> list[MemoryEntry]:
-    """Filter without changing stored rows or a caller's retained result list."""
+    """Keep only literal-False status; never mutate rows or retained lists."""
     if is_retired is None:
         return list(entries)
     active = []
@@ -200,6 +211,9 @@ def build_augmented_user_message(
 
     Pass the same retirement predicate used for retrieval to recheck retained
     results immediately before rendering. This does not verify source claims.
+    Only literal False permits grounding; unknown/non-bool status and errors
+    exclude the row. Without a predicate no retirement verification occurs.
+    Source labels are percent-encoded to preserve the single-line record format.
     """
     relevant_memories = _filter_retired(relevant_memories, is_retired)
     if not relevant_memories:
@@ -209,8 +223,9 @@ def build_augmented_user_message(
     for mem in relevant_memories:
         # Truncate very long memories
         content = mem.content[:500] if len(mem.content) > 500 else mem.content
+        source = quote(mem.source or "unknown", safe=":/._-")
         memory_lines.append(
-            f"- [{mem.memory_type}] [id={mem.id}; source={mem.source or 'unknown'}] {content}"
+            f"- [{mem.memory_type}] [id={mem.id}; source={source}] {content}"
         )
 
     memory_block = "\n".join(memory_lines)
