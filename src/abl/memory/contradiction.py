@@ -5,11 +5,24 @@ Star-locked contradictions → Sun Channel L2. Non-locked → newer/higher confi
 
 from __future__ import annotations
 
+import json
 import logging
+from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Any, Callable
 
-from pydantic import BaseModel, ConfigDict
+try:
+    from pydantic import BaseModel
+except ModuleNotFoundError as exc:
+    if exc.name != "pydantic":
+        raise
+    BaseModel = None
+
+if BaseModel is not None and hasattr(BaseModel, "model_dump"):
+    from pydantic import ConfigDict, field_serializer, field_validator
+else:
+    # Pydantic v1 may export ConfigDict, but cannot enforce the v2 contract.
+    BaseModel = None
 
 logger = logging.getLogger(__name__)
 
@@ -18,20 +31,85 @@ SIMILARITY_THRESHOLD = 0.8
 
 class ResolutionState(str, Enum):
     PENDING = "PENDING"
+    RETIREMENT_PENDING = "RETIREMENT_PENDING"
     ASIF_RESOLVED = "ASIF_RESOLVED"
     AUTO_RESOLVED = "AUTO_RESOLVED"
 
 
-class Contradiction(BaseModel):
-    """Frozen contradiction record."""
-    model_config = ConfigDict(frozen=True)
+def _validate_resolution(value: Any) -> ResolutionState:
+    if not isinstance(value, str):
+        raise ValueError("resolution must be a string or ResolutionState")
+    return ResolutionState(value)
 
-    existing_id: str
-    new_id: str
-    topic: str
-    similarity: float
-    resolution: ResolutionState
-    action: str  # "escalated", "newer_wins", "existing_wins", "gas_replaced"
+
+if BaseModel is not None:
+    class Contradiction(BaseModel):
+        """Frozen record; RETIREMENT_PENDING retains intent for an owner's retry.
+
+        Only AUTO_RESOLVED acknowledges durable automatic retirement. PENDING
+        awaits an operator decision; no retry is scheduled by this record.
+        """
+        model_config = ConfigDict(frozen=True)
+
+        existing_id: str
+        new_id: str
+        topic: str
+        similarity: float
+        resolution: ResolutionState
+        action: str  # Escalation, acknowledged winner, or retirement failure/unavailability.
+        retirement_id: str | None = None
+        retirement_reason: str | None = None
+
+        @field_validator("resolution", mode="before")
+        @classmethod
+        def validate_resolution(cls, value: Any) -> ResolutionState:
+            return _validate_resolution(value)
+
+        @field_serializer("resolution")
+        def serialize_resolution(self, value: ResolutionState) -> str:
+            return value.value
+else:
+    @dataclass(frozen=True)
+    class Contradiction:
+        """Validated excerpt record when Pydantic's v2 API is unavailable."""
+
+        existing_id: str
+        new_id: str
+        topic: str
+        similarity: float
+        resolution: ResolutionState
+        action: str
+        retirement_id: str | None = None
+        retirement_reason: str | None = None
+
+        def __post_init__(self) -> None:
+            for name in ("existing_id", "new_id", "topic", "action"):
+                if not isinstance(getattr(self, name), str):
+                    raise ValueError(f"{name} must be a string")
+            for name in ("retirement_id", "retirement_reason"):
+                value = getattr(self, name)
+                if value is not None and not isinstance(value, str):
+                    raise ValueError(f"{name} must be a string or None")
+            try:
+                similarity = float(self.similarity)
+                resolution = _validate_resolution(self.resolution)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("invalid similarity or resolution") from exc
+            object.__setattr__(self, "similarity", similarity)
+            object.__setattr__(self, "resolution", resolution)
+
+        def model_dump(self, *, mode: str = "python") -> dict[str, Any]:
+            data = asdict(self)
+            data["resolution"] = self.resolution.value
+            return data
+
+        def model_dump_json(self) -> str:
+            return json.dumps(self.model_dump(mode="json"), ensure_ascii=False,
+                              separators=(",", ":"))
+
+        @classmethod
+        def model_validate_json(cls, data: str | bytes | bytearray) -> Contradiction:
+            return cls(**json.loads(data))
 
 
 class ContradictionDetector:
@@ -44,6 +122,12 @@ class ContradictionDetector:
         _similarity_fn — injectable similarity function
         _contradiction_fn — injectable contradiction check (returns True if contradicting)
         _sun_channel_fn — injectable Sun Channel L2 callback
+        _retire_fn — receives str(memory_id) and reason; must return only after
+            durable retirement, or raise on failure
+
+    Retirement failures/unavailability are logged as RETIREMENT_PENDING with
+    their target and reason, for explicit owner retry. Non-escalation alone is
+    not evidence that a losing memory was retired.
     """
 
     def __init__(
@@ -103,18 +187,16 @@ class ContradictionDetector:
             if not self._contradiction_fn(new_content, entry.content):
                 continue
 
-            # Contradiction found — resolve
+            # Contradiction found — select a proposed winner.
             existing_tier = self._get_tier(str(entry.id))
             existing_confidence = self._get_confidence(str(entry.id))
             topic = new_content[:100]
+            resolution = ResolutionState.PENDING
+            retirement_id = retirement_reason = None
 
             if existing_tier == "star":
                 # Star-locked → escalate to the operator
-                contradiction = Contradiction(
-                    existing_id=str(entry.id), new_id=new_id,
-                    topic=topic, similarity=sim,
-                    resolution=ResolutionState.PENDING, action="escalated",
-                )
+                action = "escalated"
                 if self._sun_channel_fn:
                     self._sun_channel_fn("contradiction_star_locked", {
                         "existing_id": str(entry.id),
@@ -122,39 +204,42 @@ class ContradictionDetector:
                         "topic": topic,
                     })
             elif existing_tier == "gas":
-                contradiction = Contradiction(
-                    existing_id=str(entry.id), new_id=new_id,
-                    topic=topic, similarity=sim,
-                    resolution=ResolutionState.AUTO_RESOLVED, action="gas_replaced",
-                )
+                action = "gas_replaced"
             elif new_confidence > existing_confidence:
-                contradiction = Contradiction(
-                    existing_id=str(entry.id), new_id=new_id,
-                    topic=topic, similarity=sim,
-                    resolution=ResolutionState.AUTO_RESOLVED, action="newer_wins",
-                )
+                action = "newer_wins"
             else:
-                contradiction = Contradiction(
-                    existing_id=str(entry.id), new_id=new_id,
-                    topic=topic, similarity=sim,
-                    resolution=ResolutionState.AUTO_RESOLVED, action="existing_wins",
-                )
+                action = "existing_wins"
 
             # Actually RETIRE the loser so it stops being recalled — not just
             # classified. newer_wins/gas_replaced retire the existing memory;
             # existing_wins retires the just-written one. star is escalated to
             # the operator (above), never auto-retired.
-            if self._retire_fn is not None and contradiction.action != "escalated":
+            if action != "escalated":
                 loser = (
                     str(entry.id)
-                    if contradiction.action in ("newer_wins", "gas_replaced")
+                    if action in ("newer_wins", "gas_replaced")
                     else new_id
                 )
-                try:
-                    self._retire_fn(loser, f"contradiction:{contradiction.action}")
-                except Exception:
-                    logger.warning("Contradiction retire failed for %s", loser, exc_info=True)
+                retirement_id = loser
+                retirement_reason = f"contradiction:{action}"
+                resolution = ResolutionState.RETIREMENT_PENDING
+                if self._retire_fn is None:
+                    action = "retirement_unavailable"
+                else:
+                    try:
+                        self._retire_fn(loser, retirement_reason)
+                    except Exception:
+                        logger.warning("Contradiction retire failed for %s", loser, exc_info=True)
+                        action = "retirement_failed"
+                    else:
+                        resolution = ResolutionState.AUTO_RESOLVED
 
+            contradiction = Contradiction(
+                existing_id=str(entry.id), new_id=new_id,
+                topic=topic, similarity=sim,
+                resolution=resolution, action=action,
+                retirement_id=retirement_id, retirement_reason=retirement_reason,
+            )
             results.append(contradiction)
             self._contradictions.append(contradiction)
 
